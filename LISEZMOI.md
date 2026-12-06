@@ -90,6 +90,7 @@ Le bot peut tourner gratuitement sur GitHub, toutes les 5 minutes du lundi au ve
 
 ## Autres sources de données (sans MT5)
 - `--source yahoo` : sans compte, mais c'est le future GC=F (quelques $ d'écart avec le spot).
+- `--source twelvedata` : prix spot XAU/USD, avec une clé gratuite de twelvedata.com dans `TWELVEDATA_KEY` (en ligne : secret GitHub `TWELVEDATA_KEY`).
 - `--source oanda` : même flux que GoCharting, avec un jeton API d'un compte démo OANDA dans `OANDA_TOKEN`.
 - `--source csv --csv fichier.csv` : un export de bougies 1m ou 5m (colonnes time,open,high,low,close).
 

@@ -26,6 +26,7 @@ Sources de données :
                     pip install MetaTrader5). Lecture seule, aucun ordre envoyé.
   --source oanda  : même flux que ton graphique GoCharting (OANDA). Compte démo gratuit,
                     jeton API dans la variable d'environnement OANDA_TOKEN.
+  --source twelvedata : prix spot XAU/USD, clé gratuite twelvedata.com dans TWELVEDATA_KEY.
   --source yahoo  : sans compte, mais c'est le future GC=F (écart de quelques $ avec le spot).
   --source csv    : fichier exporté (MT4/MT5, etc.) en 1m ou 5m : time,open,high,low,close
 
@@ -131,6 +132,39 @@ def charger_mt5(jours, symbole="XAUUSD", decalage_h=None):
     df = df.set_index("time")[["open", "high", "low", "close"]].astype(float)
     print(f"MT5 : {len(df)} bougies 5m de {symbole} (décalage serveur estimé : UTC{decalage_h:+d})")
     return df
+
+
+def charger_twelvedata(jours, symbole="XAU/USD"):
+    """Prix spot XAU/USD de Twelve Data (clé gratuite dans TWELVEDATA_KEY, 800 requêtes/jour)."""
+    import requests
+    cle = os.environ.get("TWELVEDATA_KEY")
+    if not cle:
+        sys.exit("Variable TWELVEDATA_KEY manquante. Ou utilise --source yahoo.")
+    debut = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=jours)
+    lignes, fin = [], None
+    for _ in range(3):   # 5000 bougies par requête, 3 requêtes au plus
+        params = {"symbol": symbole, "interval": "5min", "outputsize": 5000, "timezone": "UTC",
+                  "order": "desc", "apikey": cle.strip()}
+        if fin is not None:
+            params["end_date"] = (fin - pd.Timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        r = requests.get("https://api.twelvedata.com/time_series", params=params, timeout=30)
+        donnees = r.json()
+        if donnees.get("status") != "ok":
+            if lignes:
+                break
+            sys.exit(f"Twelve Data : {donnees.get('message', 'réponse invalide')}")
+        valeurs = donnees.get("values", [])
+        for v in valeurs:
+            lignes.append((v["datetime"], float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"])))
+        if not valeurs:
+            break
+        fin = pd.Timestamp(valeurs[-1]["datetime"], tz="UTC")
+        if fin <= debut or len(valeurs) < 5000:
+            break
+    df = pd.DataFrame(lignes, columns=["time", "open", "high", "low", "close"])
+    df["time"] = pd.to_datetime(df["time"], utc=True)
+    df = df.drop_duplicates("time").set_index("time").sort_index()
+    return df[df.index >= debut]
 
 
 def charger_yahoo(jours, symbole="GC=F"):
@@ -595,7 +629,7 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
 # ----------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Signaux XAUUSD ICT/SMC multi-unités (aide à la décision)")
-    ap.add_argument("--source", choices=["mt5", "oanda", "yahoo", "csv"], default="mt5")
+    ap.add_argument("--source", choices=["mt5", "oanda", "twelvedata", "yahoo", "csv"], default="mt5")
     ap.add_argument("--symbole", default="XAUUSD", help="nom du symbole dans MT5 (ex. XAUUSD, XAUUSDm, GOLD)")
     ap.add_argument("--csv", help="fichier CSV en 1m ou 5m (time,open,high,low,close)")
     ap.add_argument("--decalage-serveur", type=int, help="décalage horaire du serveur MT5 par rapport à UTC (auto par défaut)")
@@ -621,6 +655,8 @@ def main():
             df = charger_mt5(a.jours, a.symbole, a.decalage_serveur)
         elif a.source == "oanda":
             df = charger_oanda(a.jours)
+        elif a.source == "twelvedata":
+            df = charger_twelvedata(a.jours)
         elif a.source == "yahoo":
             df = charger_yahoo(a.jours)
         else:

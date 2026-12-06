@@ -23,8 +23,10 @@ jobs:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       OANDA_TOKEN: ${{ secrets.OANDA_TOKEN }}
-      # Prix spot OANDA si le secret OANDA_TOKEN existe, sinon Yahoo (future GC=F)
-      SOURCE: ${{ secrets.OANDA_TOKEN != '' && 'oanda' || 'yahoo' }}
+      TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
+      # Prix spot : OANDA si le secret OANDA_TOKEN existe, sinon Twelve Data si TWELVEDATA_KEY existe,
+      # sinon Yahoo (future GC=F, quelques $ d'écart avec le spot)
+      SOURCE: ${{ secrets.OANDA_TOKEN != '' && 'oanda' || (secrets.TWELVEDATA_KEY != '' && 'twelvedata' || 'yahoo') }}
     steps:
       - uses: actions/checkout@v5
 
