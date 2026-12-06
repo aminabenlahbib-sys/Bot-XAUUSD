@@ -164,6 +164,12 @@ def charger_twelvedata(jours, symbole="XAU/USD"):
     df = pd.DataFrame(lignes, columns=["time", "open", "high", "low", "close"])
     df["time"] = pd.to_datetime(df["time"], utc=True)
     df = df.drop_duplicates("time").set_index("time").sort_index()
+    # Twelve Data renvoie aussi des bougies pendant la fermeture du week-end : on les retire
+    # (marché de l'or fermé du vendredi 22h au dimanche 22h UTC environ)
+    j, h = df.index.dayofweek, df.index.hour
+    ferme = (j == 5) | ((j == 6) & (h < 22)) | ((j == 4) & (h >= 22))
+    print(f"Twelve Data : {len(df)} bougies 5m, {int(ferme.sum())} bougies de week-end retirées", file=sys.stderr)
+    df = df[~ferme]
     return df[df.index >= debut]
 
 
