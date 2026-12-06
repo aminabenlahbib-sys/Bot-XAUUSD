@@ -347,7 +347,7 @@ def _egaux(liqs, prix, tol):
     return sum(abs(p - prix) <= tol for p, _ in liqs) >= 2
 
 
-def detecter_signaux(b, cfg=CONFIG):
+def detecter_signaux(b, cfg=CONFIG, etat_final=None):
     n = len(b)
     h, l, c = b["high"].to_numpy(), b["low"].to_numpy(), b["close"].to_numpy()
     sh5, sl5, a5 = b["sh"].to_numpy(), b["sl"].to_numpy(), b["atr"].to_numpy()
@@ -388,7 +388,47 @@ def detecter_signaux(b, cfg=CONFIG):
             sweep[sens] = None
             if sig:
                 signaux.append(sig)
+    if etat_final is not None:
+        etat_final.update({k: (dict(v) if v else None) for k, v in sweep.items()})
     return signaux
+
+
+def pre_alertes(b, cfg=CONFIG):
+    """Setups en formation : sweep déjà fait dans le sens du biais, il ne manque que le CHoCH 5m.
+    On calcule le plan comme si le CHoCH se faisait maintenant (entrée = niveau du CHoCH)."""
+    sweeps = {}
+    detecter_signaux(b, cfg, etat_final=sweeps)
+    n = len(b)
+    res = []
+    for sens, sw in sweeps.items():
+        if not sw:
+            continue
+        niveau = b["sh"].iat[-1] if sens == 1 else b["sl"].iat[-1]
+        if pd.isna(niveau) or (sens == 1 and b["close"].iat[-1] >= niveau) or (sens == -1 and b["close"].iat[-1] <= niveau):
+            continue
+        b2 = b.copy()
+        b2.iloc[-1, b2.columns.get_loc("close")] = niveau
+        sig = evaluer_setup(b2, n - 1, sens, dict(sw), cfg)
+        if sig:
+            sig.update({"niveau_choch": niveau, "sweep_date": b.index[sw["i"]], "sweep_niveau": sw["niveau"],
+                        "expire": b.index[sw["i"]] + cfg["sweep_validite"] * DUREES["5m"]})
+            res.append(sig)
+    return res
+
+
+def texte_pre_alerte(p):
+    achat = p["sens"] == 1
+    ordre = "Buy Stop" if achat else "Sell Stop"
+    cote = "au-dessus de" if achat else "en dessous de"
+    raisons = [r for r in p["raisons"] if not r.startswith("sweep du")]
+    return (f"⚠️ PRÉ-ALERTE XAUUSD {'ACHAT' if achat else 'VENTE'} possible | {heure_locale(p['sweep_date'])}\n"
+            f"  Sweep du {p['raisons'][0].split('sweep du ')[1].split(' puis')[0]} fait ({p['sweep_niveau']:.2f}).\n"
+            f"  Le signal sera confirmé si une bougie 5m clôture {cote} {p['niveau_choch']:.2f}.\n"
+            f"  Plan possible : ordre {ordre} à {p['niveau_choch']:.2f} | SL {p['sl']:.2f} "
+            f"({abs(p['entree'] - p['sl']):.2f} $) | TP1 {p['tp1']:.2f} (R/R 1:{p['rr']:.1f}) | TP2 {p['tp2']:.2f}\n"
+            f"  Confiance estimée {p['score']}/100 : {', '.join(raisons)}\n"
+            f"  Annule si le prix clôture {'sous' if achat else 'au-dessus de'} {p['sweep_niveau']:.2f} "
+            f"ou si rien ne se passe avant {heure_locale(p['expire'])}.")
 
 
 def evaluer_setup(b, i, sens, s, cfg=CONFIG):
@@ -620,14 +660,24 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
     for s in signaux:
         cle = s["date"].isoformat()
         if s["date"] >= limite and cle not in deja:
-            texte = texte_signal(s) + f"\n  Prix actuel {prix:.2f} : vérifie ton graphique avant d'entrer."
+            texte = "✅ SIGNAL CONFIRMÉ " + texte_signal(s) + f"\n  Prix actuel {prix:.2f} : vérifie ton graphique avant d'entrer."
             print("\n*** NOUVEAU SIGNAL ***\n" + texte)
             envoyer_telegram(texte)
             deja.add(cle)
             nouveaux += 1
+    if CONFIG.get("pre_alertes", True):
+        for p in pre_alertes(b):
+            cle = f"pre:{p['sens']}:{p['sweep_date'].isoformat()}"
+            if cle not in deja:
+                texte = texte_pre_alerte(p)
+                print("\n*** PRÉ-ALERTE ***\n" + texte)
+                envoyer_telegram(texte)
+                deja.add(cle)
+                nouveaux += 1
     # on oublie les signaux de plus de 7 jours pour garder le fichier petit
     vieux = (maintenant - pd.Timedelta(days=7)).isoformat()
-    deja = sorted(d for d in deja if d >= vieux)
+    date_de = lambda cle: cle.split(":", 2)[2] if cle.startswith("pre:") else cle   # "pre:1:<date>"
+    deja = sorted(d for d in deja if date_de(d) >= vieux)
     with open(fichier_etat, "w", encoding="utf-8") as f:
         json.dump(deja, f, indent=1)
     print(f"\nVérification terminée : {nouveaux} nouveau(x) signal(aux) envoyé(s).")
