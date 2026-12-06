@@ -22,6 +22,9 @@ jobs:
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      OANDA_TOKEN: ${{ secrets.OANDA_TOKEN }}
+      # Prix spot OANDA si le secret OANDA_TOKEN existe, sinon Yahoo (future GC=F)
+      SOURCE: ${{ secrets.OANDA_TOKEN != '' && 'oanda' || 'yahoo' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -35,10 +38,10 @@ jobs:
 
       - name: Message de test (lancement manuel seulement)
         if: github.event_name == 'workflow_dispatch'
-        run: python bot_xauusd_smc.py --source yahoo --test-telegram
+        run: python bot_xauusd_smc.py --source $SOURCE --test-telegram
 
       - name: Chercher un nouveau signal
-        run: python bot_xauusd_smc.py --source yahoo --une-fois
+        run: python bot_xauusd_smc.py --source $SOURCE --une-fois
 
       - name: Retenir les signaux déjà envoyés
         run: |
