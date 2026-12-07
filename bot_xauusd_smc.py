@@ -67,6 +67,7 @@ CONFIG = {
     "zones_max": 8,             # OB/FVG gardés par côté et par unité de temps
     "egalite_tolerance_atr": 0.15,  # sommets/creux « égaux » (liquidité)
     "jours_historique": 45,
+    "score_min_alerte": 85,     # en ligne : on n'envoie que les signaux / pré-alertes avec au moins ce score
 }
 
 RESAMPLE = {"15m": "15min", "1h": "1h", "4h": "4h"}
@@ -661,7 +662,7 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
     nouveaux = 0
     for s in signaux:
         cle = s["date"].isoformat()
-        if s["date"] >= limite and cle not in deja:
+        if s["date"] >= limite and cle not in deja and s["score"] >= CONFIG["score_min_alerte"]:
             texte = "✅ SIGNAL CONFIRMÉ " + texte_signal(s) + f"\n  Prix actuel {prix:.2f} : vérifie ton graphique avant d'entrer."
             print("\n*** NOUVEAU SIGNAL ***\n" + texte)
             envoyer_telegram(texte)
@@ -670,7 +671,7 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
     if CONFIG.get("pre_alertes", True):
         for p in pre_alertes(b):
             cle = f"pre:{p['sens']}:{p['sweep_date'].isoformat()}"
-            if cle not in deja:
+            if cle not in deja and p["score"] >= CONFIG["score_min_alerte"]:
                 texte = texte_pre_alerte(p)
                 print("\n*** PRÉ-ALERTE ***\n" + texte)
                 envoyer_telegram(texte)
@@ -725,12 +726,15 @@ def main():
     ap.add_argument("--boucle-minutes", type=int, default=0,
                     help="avec --une-fois : recommence à chaque clôture de bougie 5m pendant N minutes")
     ap.add_argument("--fin-utc", type=int, default=21, help="heure UTC où la boucle s'arrête (défaut 21)")
+    ap.add_argument("--score-min", type=int, help="score minimum pour envoyer une alerte (défaut CONFIG)")
     ap.add_argument("--test-telegram", action="store_true", help="envoie un message de test avec le prix et le biais")
     a = ap.parse_args()
     if a.sans_kill_zone:
         CONFIG["kill_zones_obligatoires"] = False
     if a.biais_souple:
         CONFIG["biais_strict"] = False
+    if a.score_min is not None:
+        CONFIG["score_min_alerte"] = a.score_min
 
     def charger():
         if a.source == "mt5":
