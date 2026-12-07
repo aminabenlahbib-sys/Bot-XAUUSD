@@ -1,12 +1,19 @@
 # Fait tourner le bot en ligne, sans PC, et envoie les signaux sur Telegram.
-# Toutes les 5 minutes, du lundi au vendredi, de 6h à 20h UTC (couvre les kill zones Londres et New York).
-# Lancement manuel (onglet Actions > Bot XAUUSD > Run workflow) : envoie aussi un message de test.
+# Du lundi au vendredi, de 6h à 21h UTC : le bot reste allumé et vérifie à chaque clôture de bougie 5m
+# (une session dure jusqu'à 5h45, la suivante prend le relais). GitHub lance les tâches planifiées
+# avec beaucoup de retard, d'où cette boucle plutôt qu'un lancement toutes les 5 minutes.
+# Lancement manuel (onglet Actions > Bot XAUUSD > Run workflow) : message de test + une vérification.
 name: Bot XAUUSD
 
 on:
   schedule:
-    - cron: "*/5 6-20 * * 1-5"
+    - cron: "0,30 6-20 * * 1-5"
   workflow_dispatch:
+    inputs:
+      continu:
+        description: "Rester allumé jusqu'à 21h UTC (sinon : message de test + une vérification)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -18,7 +25,7 @@ concurrency:
 jobs:
   verifier:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -26,6 +33,7 @@ jobs:
       TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
       # Prix spot : OANDA si le secret OANDA_TOKEN existe, sinon Twelve Data si TWELVEDATA_KEY existe,
       # sinon Yahoo (future GC=F, quelques $ d'écart avec le spot)
+      SAUVER_ETAT_GIT: "1"
       SOURCE: ${{ secrets.OANDA_TOKEN != '' && 'oanda' || (secrets.TWELVEDATA_KEY != '' && 'twelvedata' || 'yahoo') }}
     steps:
       - uses: actions/checkout@v5
@@ -39,16 +47,15 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Message de test (lancement manuel seulement)
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.continu
         run: python bot_xauusd_smc.py --source $SOURCE --test-telegram
 
-      - name: Chercher un nouveau signal
-        run: python bot_xauusd_smc.py --source $SOURCE --une-fois
-
-      - name: Retenir les signaux déjà envoyés
+      - name: Préparer la sauvegarde des signaux envoyés
         run: |
-          touch signaux_envoyes.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add signaux_envoyes.json
-          git diff --cached --quiet || (git commit -m "Signaux envoyés" && git push)
+
+      - name: Chercher un nouveau signal (une fois si lancement manuel, sinon en continu)
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.continu }}" = "true" ]; then BOUCLE=345; else BOUCLE=0; fi
+          python -u bot_xauusd_smc.py --source $SOURCE --une-fois --boucle-minutes $BOUCLE

@@ -41,6 +41,7 @@ Exemples :
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -134,7 +135,7 @@ def charger_mt5(jours, symbole="XAUUSD", decalage_h=None):
     return df
 
 
-def charger_twelvedata(jours, symbole="XAU/USD"):
+def charger_twelvedata(jours, symbole="XAU/USD", taille=5000, max_requetes=3):
     """Prix spot XAU/USD de Twelve Data (clé gratuite dans TWELVEDATA_KEY, 800 requêtes/jour)."""
     import requests
     cle = os.environ.get("TWELVEDATA_KEY")
@@ -142,8 +143,8 @@ def charger_twelvedata(jours, symbole="XAU/USD"):
         sys.exit("Variable TWELVEDATA_KEY manquante. Ou utilise --source yahoo.")
     debut = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=jours)
     lignes, fin = [], None
-    for _ in range(3):   # 5000 bougies par requête, 3 requêtes au plus
-        params = {"symbol": symbole, "interval": "5min", "outputsize": 5000, "timezone": "UTC",
+    for _ in range(max_requetes):   # 5000 bougies au plus par requête
+        params = {"symbol": symbole, "interval": "5min", "outputsize": taille, "timezone": "UTC",
                   "order": "desc", "apikey": cle.strip()}
         if fin is not None:
             params["end_date"] = (fin - pd.Timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
@@ -159,7 +160,7 @@ def charger_twelvedata(jours, symbole="XAU/USD"):
         if not valeurs:
             break
         fin = pd.Timestamp(valeurs[-1]["datetime"], tz="UTC")
-        if fin <= debut or len(valeurs) < 5000:
+        if fin <= debut or len(valeurs) < taille:
             break
     df = pd.DataFrame(lignes, columns=["time", "open", "high", "low", "close"])
     df["time"] = pd.to_datetime(df["time"], utc=True)
@@ -168,7 +169,8 @@ def charger_twelvedata(jours, symbole="XAU/USD"):
     # (marché de l'or fermé du vendredi 22h au dimanche 22h UTC environ)
     j, h = df.index.dayofweek, df.index.hour
     ferme = (j == 5) | ((j == 6) & (h < 22)) | ((j == 4) & (h >= 22))
-    print(f"Twelve Data : {len(df)} bougies 5m, {int(ferme.sum())} bougies de week-end retirées", file=sys.stderr)
+    if taille == 5000:
+        print(f"Twelve Data : {len(df)} bougies 5m, {int(ferme.sum())} bougies de week-end retirées", file=sys.stderr)
     df = df[~ferme]
     return df[df.index >= debut]
 
@@ -682,6 +684,27 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
         json.dump(deja, f, indent=1)
     print(f"\nVérification terminée : {nouveaux} nouveau(x) signal(aux) envoyé(s).")
 
+def sauver_etat_git(fichier):
+    """En ligne (GitHub Actions) : enregistre le fichier des signaux envoyés dans le dépôt."""
+    if os.environ.get("SAUVER_ETAT_GIT") != "1":
+        return
+    git = lambda *x: subprocess.run(["git", *x], capture_output=True, text=True)
+    git("add", fichier)
+    if git("diff", "--cached", "--quiet").returncode == 0:
+        return
+    git("commit", "-q", "-m", "Signaux envoyés")
+    git("pull", "-q", "--rebase")
+    r = git("push", "-q")
+    if r.returncode:
+        print("Sauvegarde git impossible :", r.stderr.strip(), file=sys.stderr)
+
+
+def attendre_prochaine_bougie(marge_s=20):
+    """Dort jusqu'à la clôture de la prochaine bougie 5m (+ une petite marge)."""
+    maintenant = pd.Timestamp.now(tz="UTC")
+    prochaine = maintenant.floor("5min") + pd.Timedelta(minutes=5, seconds=marge_s)
+    time.sleep(max(1.0, (prochaine - maintenant).total_seconds()))
+
 # ----------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Signaux XAUUSD ICT/SMC multi-unités (aide à la décision)")
@@ -699,6 +722,9 @@ def main():
     ap.add_argument("--etat", default="signaux_envoyes.json", help="fichier des signaux déjà envoyés (--une-fois)")
     ap.add_argument("--fenetre", type=int, default=45,
                     help="minutes pendant lesquelles un signal est encore envoyé (--une-fois)")
+    ap.add_argument("--boucle-minutes", type=int, default=0,
+                    help="avec --une-fois : recommence à chaque clôture de bougie 5m pendant N minutes")
+    ap.add_argument("--fin-utc", type=int, default=21, help="heure UTC où la boucle s'arrête (défaut 21)")
     ap.add_argument("--test-telegram", action="store_true", help="envoie un message de test avec le prix et le biais")
     a = ap.parse_args()
     if a.sans_kill_zone:
@@ -722,7 +748,8 @@ def main():
             sys.exit(f"Aucune bougie reçue de la source « {a.source} ». Réessaie plus tard.")
         return df
 
-    b, tf = preparer(charger())
+    df = charger()
+    b, tf = preparer(df)
     signaux = detecter_signaux(b)
     rapport(b, tf, signaux)
     if a.test_telegram:
@@ -733,6 +760,25 @@ def main():
         print("\nMessage de test envoyé sur Telegram.")
     if a.une_fois:
         verifier_une_fois(b, signaux, a.etat, a.fenetre)
+        sauver_etat_git(a.etat)
+        debut = pd.Timestamp.now(tz="UTC")
+        fin = min(debut + pd.Timedelta(minutes=a.boucle_minutes), debut.normalize() + pd.Timedelta(hours=a.fin_utc))
+        while a.boucle_minutes and pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=5) < fin:
+            attendre_prochaine_bougie()
+            try:
+                if a.source == "twelvedata":   # une seule petite requête : on complète l'historique
+                    neuf = charger_twelvedata(1, taille=30, max_requetes=1)
+                    df = pd.concat([df, neuf])
+                    df = df[~df.index.duplicated(keep="last")].sort_index()
+                    df = garder_bougies_cloturees(df[df.index >= df.index[-1] - pd.Timedelta(days=a.jours)])
+                else:
+                    df = charger()
+                b, tf = preparer(df)
+                print(f"\n[{heure_locale(b.index[-1] + DUREES['5m'])}] prix {b['close'].iat[-1]:.2f}", end=" | ")
+                verifier_une_fois(b, detecter_signaux(b), a.etat, a.fenetre)
+                sauver_etat_git(a.etat)
+            except (Exception, SystemExit) as e:
+                print("Erreur, on réessaie à la prochaine bougie :", e, file=sys.stderr)
         return
     if a.backtest:
         t = backtest(b, signaux)
