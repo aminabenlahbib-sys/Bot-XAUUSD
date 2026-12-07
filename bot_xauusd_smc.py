@@ -763,6 +763,10 @@ def main():
         sauver_etat_git(a.etat)
         debut = pd.Timestamp.now(tz="UTC")
         fin = min(debut + pd.Timedelta(minutes=a.boucle_minutes), debut.normalize() + pd.Timedelta(hours=a.fin_utc))
+        if a.boucle_minutes and debut + pd.Timedelta(minutes=5) < fin:
+            envoyer_telegram(f"🟢 Bot XAUUSD en surveillance jusqu'à {heure_locale(fin)[-5:]} | prix {b['close'].iat[-1]:.2f} | "
+                             f"biais 4h {nom_tendance(tf['4h']['tendance'].iat[-1])}, 1h {nom_tendance(tf['1h']['tendance'].iat[-1])}\n"
+                             "Pas de message = pas de setup. Je t'écris dès qu'un sweep ou un signal apparaît.")
         while a.boucle_minutes and pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=5) < fin:
             attendre_prochaine_bougie()
             try:
