@@ -80,6 +80,7 @@ Le bot peut tourner gratuitement sur GitHub, toutes les 5 minutes du lundi au ve
 - Onglet Actions > Bot XAUUSD > Run workflow : tu dois recevoir un message de test sur Telegram.
 - Il utilise la source `yahoo` (future GC=F, quelques $ d'écart avec le spot) et le mode `--une-fois`, qui retient les signaux déjà envoyés dans `signaux_envoyes.json`.
 - **Pré-alerte** : dès qu'un sweep de liquidité est fait dans le sens du biais, le bot envoie une pré-alerte avec le niveau de CHoCH à surveiller et un plan (ordre Buy Stop / Sell Stop, SL, TP). Toutes les pré-alertes ne seront pas confirmées.
+- **News** : chaque matin, le bot envoie les annonces USD à fort impact du jour (calendrier ForexFactory) avec l'effet habituel sur l'or, et ajoute un avertissement aux signaux proches d'une annonce.
 - Les lancements planifiés de GitHub peuvent avoir quelques minutes de retard : vérifie toujours le prix sur ton graphique avant d'entrer.
 - Si le dépôt ne bouge pas pendant 60 jours, GitHub met la planification en pause : onglet Actions > Bot XAUUSD > Enable workflow pour la relancer.
 

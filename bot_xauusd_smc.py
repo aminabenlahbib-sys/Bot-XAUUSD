@@ -638,6 +638,70 @@ def envoyer_telegram(texte):
         print("Telegram : échec de l'envoi :", type(e).__name__, file=sys.stderr)
     return False
 
+# ----------------------------------------------------------------------------
+# Calendrier économique (news USD à fort impact) : source gratuite ForexFactory
+# ----------------------------------------------------------------------------
+URL_CALENDRIER = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+# indicateurs pour lesquels un chiffre PLUS HAUT que prévu est mauvais pour le dollar (donc plutôt bon pour l'or)
+INVERSES = ("unemployment", "jobless", "claims")
+_cache_cal = {"t": None, "ev": []}
+
+
+def calendrier_usd(impacts=("High",)):
+    """Évènements USD de la semaine (liste de dicts avec 'date' en UTC). Liste vide si la source ne répond pas."""
+    maintenant = pd.Timestamp.now(tz="UTC")
+    if _cache_cal["t"] is not None and maintenant - _cache_cal["t"] < pd.Timedelta(hours=1):
+        return _cache_cal["ev"]
+    try:
+        import requests
+        brut = requests.get(URL_CALENDRIER, timeout=15, headers={"User-Agent": "bot-signaux"}).json()
+        ev = []
+        for e in brut:
+            if e.get("country") == "USD" and e.get("impact") in impacts:
+                ev.append({**e, "date": pd.Timestamp(e["date"]).tz_convert("UTC")})
+        _cache_cal.update(t=maintenant, ev=sorted(ev, key=lambda e: e["date"]))
+    except Exception as e:
+        print("Calendrier économique indisponible :", type(e).__name__, file=sys.stderr)
+        _cache_cal["t"] = maintenant   # on réessaiera dans une heure
+    return _cache_cal["ev"]
+
+
+def effet_or(titre):
+    t = titre.lower()
+    if any(k in t for k in ("fomc", "federal funds", "fed chair", "powell", "press conference", "minutes")):
+        return "ton dur (taux hauts) -> or en baisse ; ton souple -> or en hausse"
+    if any(k in t for k in INVERSES):
+        return "plus haut que prévu -> or plutôt en hausse ; plus bas -> or plutôt en baisse"
+    return "plus haut que prévu -> dollar fort, or plutôt en baisse ; plus bas -> or plutôt en hausse"
+
+
+def texte_news_du_jour(jour=None):
+    jour = (jour or pd.Timestamp.now(tz="UTC")).tz_convert(CONFIG["fuseau_affichage"]).date()
+    ev = [e for e in calendrier_usd() if e["date"].tz_convert(CONFIG["fuseau_affichage"]).date() == jour]
+    if not ev:
+        return "📰 News USD à fort impact aujourd'hui : aucune. Marché plutôt technique."
+    lignes = ["📰 News USD à fort impact aujourd'hui (volatilité forte sur l'or) :"]
+    for e in ev:
+        prev = f" | prévu {e['forecast']}" if e.get("forecast") else ""
+        prec = f" | précédent {e['previous']}" if e.get("previous") else ""
+        lignes.append(f"• {heure_locale(e['date'])[-5:]} {e['title']}{prev}{prec}\n   {effet_or(e['title'])}")
+    lignes.append("Évite d'entrer juste avant ces annonces : le prix peut toucher ton SL puis repartir.")
+    return "\n".join(lignes)
+
+
+def alerte_news(moment=None, avant_min=30, apres_min=30):
+    """Texte d'avertissement si une news USD à fort impact tombe autour de ce moment."""
+    moment = moment or pd.Timestamp.now(tz="UTC")
+    proches = [e for e in calendrier_usd()
+               if -pd.Timedelta(minutes=apres_min) <= e["date"] - moment <= pd.Timedelta(minutes=avant_min)]
+    if not proches:
+        return ""
+    e = proches[0]
+    ecart = int((e["date"] - moment).total_seconds() // 60)
+    quand = f"dans {ecart} min" if ecart > 0 else (f"il y a {-ecart} min" if ecart < 0 else "maintenant")
+    return f"\n  ⚠️ News à fort impact : {e['title']} à {heure_locale(e['date'])[-5:]} ({quand}). Volatilité forte, réduis le risque ou attends."
+
+
 def resume_court(b, tf):
     r = b.iloc[-1]
     lignes = [f"Bot XAUUSD en ligne ✅ | {heure_locale(b.index[-1] + DUREES['5m'])}",
@@ -645,6 +709,8 @@ def resume_court(b, tf):
     for nom in ("4h", "1h", "15m"):
         lignes.append(f"Biais {nom} : {nom_tendance(tf[nom]['tendance'].iat[-1])}")
     lignes.append("Tu recevras un message ici à chaque nouveau signal.")
+    lignes.append("")
+    lignes.append(texte_news_du_jour())
     return "\n".join(lignes)
 
 
@@ -663,23 +729,28 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
     for s in signaux:
         cle = s["date"].isoformat()
         if s["date"] >= limite and cle not in deja and s["score"] >= CONFIG["score_min_alerte"]:
-            texte = "✅ SIGNAL CONFIRMÉ " + texte_signal(s) + f"\n  Prix actuel {prix:.2f} : vérifie ton graphique avant d'entrer."
+            texte = ("✅ SIGNAL CONFIRMÉ " + texte_signal(s) + f"\n  Prix actuel {prix:.2f} : vérifie ton graphique avant d'entrer."
+                     + alerte_news())
             print("\n*** NOUVEAU SIGNAL ***\n" + texte)
             envoyer_telegram(texte)
             deja.add(cle)
             nouveaux += 1
+    cle_news = "news:" + maintenant.tz_convert(CONFIG["fuseau_affichage"]).strftime("%Y-%m-%d")
+    if CONFIG.get("resume_news", True) and cle_news not in deja and os.environ.get("TELEGRAM_TOKEN"):
+        if envoyer_telegram(texte_news_du_jour()):
+            deja.add(cle_news)
     if CONFIG.get("pre_alertes", True):
         for p in pre_alertes(b):
             cle = f"pre:{p['sens']}:{p['sweep_date'].isoformat()}"
             if cle not in deja and p["score"] >= CONFIG["score_min_alerte"]:
-                texte = texte_pre_alerte(p)
+                texte = texte_pre_alerte(p) + alerte_news(avant_min=90)
                 print("\n*** PRÉ-ALERTE ***\n" + texte)
                 envoyer_telegram(texte)
                 deja.add(cle)
                 nouveaux += 1
     # on oublie les signaux de plus de 7 jours pour garder le fichier petit
     vieux = (maintenant - pd.Timedelta(days=7)).isoformat()
-    date_de = lambda cle: cle.split(":", 2)[2] if cle.startswith("pre:") else cle   # "pre:1:<date>"
+    date_de = lambda cle: cle.split(":", 2)[2] if cle.startswith("pre:") else cle.removeprefix("news:")
     deja = sorted(d for d in deja if date_de(d) >= vieux)
     with open(fichier_etat, "w", encoding="utf-8") as f:
         json.dump(deja, f, indent=1)
