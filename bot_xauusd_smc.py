@@ -59,9 +59,14 @@ CONFIG = {
     "kill_zones_obligatoires": True,
     "kill_zones_ny": [(2, 5, "Londres"), (7, 10, "New York AM"), (13, 15, "New York PM")],  # heures New York
     "rr_min": 2.0,              # R/R minimum pour TP1
-    "rr_max": 5.0,              # TP1 plafonné (la liquidité plus lointaine devient TP2)
+    "rr_max": 3.0,              # TP1 plafonné (la liquidité plus lointaine devient TP2). Avant : 5
     "sweep_validite": 36,       # bougies 5m pendant lesquelles un sweep reste exploitable (3 h)
-    "sl_marge_atr": 0.1,        # marge sous/sur la mèche du sweep, en ATR 5m
+    "sl_marge_atr": 0.3,        # marge sous/sur la mèche du sweep, en ATR 5m. Avant : 0.1
+    "sl_marge_dollars": 0.8,    # marge minimale en $ (spread + écart entre le flux du bot et celui du courtier)
+    "sl_min_atr_15m": 1.0,      # SL au moins à 1 ATR 15m de l'entrée (sinon le bruit normal le touche). 0 = désactivé
+    "be_a_r": 1.0,              # à +1R, remonter le SL au prix d'entrée (break-even). 0 = désactivé
+    "pause_meme_sens_h": 3,     # pas de nouveau signal dans le même sens pendant 3 h (évite 3 trades sur le même setup)
+    "bloquer_news_min": 30,     # en ligne : pas de signal 30 min avant / après une news USD à fort impact. 0 = simple avertissement
     "risque_max_atr_1h": 1.5,   # on ignore les setups dont le SL est trop large
     "fvg_min_atr": 0.15,        # taille minimale d'un FVG, en ATR
     "zones_max": 8,             # OB/FVG gardés par côté et par unité de temps
@@ -390,6 +395,9 @@ def detecter_signaux(b, cfg=CONFIG, etat_final=None):
             sig = evaluer_setup(b, i, sens, s, cfg)
             sweep[sens] = None
             if sig:
+                pause = cfg.get("pause_meme_sens_h", 0) * 12
+                if pause and any(x["sens"] == sens and i - x["i"] < pause for x in signaux[-3:]):
+                    continue        # même setup déjà signalé : un 2e ou 3e trade perdrait en même temps
                 signaux.append(sig)
     if etat_final is not None:
         etat_final.update({k: (dict(v) if v else None) for k, v in sweep.items()})
@@ -421,13 +429,13 @@ def pre_alertes(b, cfg=CONFIG):
 
 def texte_pre_alerte(p):
     achat = p["sens"] == 1
-    ordre = "Buy Stop" if achat else "Sell Stop"
     cote = "au-dessus de" if achat else "en dessous de"
     raisons = [r for r in p["raisons"] if not r.startswith("sweep du")]
     return (f"⚠️ PRÉ-ALERTE XAUUSD {'ACHAT' if achat else 'VENTE'} possible | {heure_locale(p['sweep_date'])}\n"
             f"  Sweep du {p['raisons'][0].split('sweep du ')[1].split(' puis')[0]} fait ({p['sweep_niveau']:.2f}).\n"
             f"  Le signal sera confirmé si une bougie 5m clôture {cote} {p['niveau_choch']:.2f}.\n"
-            f"  Plan possible : ordre {ordre} à {p['niveau_choch']:.2f} | SL {p['sl']:.2f} "
+            f"  N'entre PAS avec un ordre stop (il se déclenche sur une simple mèche) : attends le signal confirmé.\n"
+            f"  Plan si confirmé : entrée vers {p['niveau_choch']:.2f} | SL {p['sl']:.2f} "
             f"({abs(p['entree'] - p['sl']):.2f} $) | TP1 {p['tp1']:.2f} (R/R 1:{p['rr']:.1f}) | TP2 {p['tp2']:.2f}\n"
             f"  Confiance estimée {p['score']}/100 : {', '.join(raisons)}\n"
             f"  Annule si le prix clôture {'sous' if achat else 'au-dessus de'} {p['sweep_niveau']:.2f} "
@@ -488,8 +496,12 @@ def evaluer_setup(b, i, sens, s, cfg=CONFIG):
         raisons.append("liquidité sur creux/sommets égaux")
 
     # stop et objectifs
-    marge = cfg["sl_marge_atr"] * r["atr"]
+    marge = max(cfg["sl_marge_atr"] * r["atr"], cfg.get("sl_marge_dollars", 0))
     sl = ext - sens * marge
+    # un SL collé à la mèche du sweep est souvent repris par une 2e mèche : distance minimale en ATR 15m
+    if cfg.get("sl_min_atr_15m") and pd.notna(r["15m_atr"]):
+        sl_mini = entree - sens * cfg["sl_min_atr_15m"] * r["15m_atr"]
+        sl = min(sl, sl_mini) if sens == 1 else max(sl, sl_mini)
     risque = abs(entree - sl)
     if risque <= 0 or risque > cfg["risque_max_atr_1h"] * r["1h_atr"]:
         return None
@@ -517,28 +529,35 @@ def evaluer_setup(b, i, sens, s, cfg=CONFIG):
     rr = abs(tp1 - entree) / risque
     if rr >= 3:
         score += 5
-    return {"i": i, "date": b.index[i], "sens": sens, "entree": entree, "sl": sl, "tp1": tp1,
+    be = entree + sens * cfg["be_a_r"] * risque if cfg.get("be_a_r") else None
+    return {"i": i, "date": b.index[i], "sens": sens, "entree": entree, "sl": sl, "tp1": tp1, "be": be,
             "tp2": tp2, "rr": rr, "tp1_type": tp1_type, "score": int(min(score, 100)), "raisons": raisons}
 
 # ----------------------------------------------------------------------------
 # Backtest
 # ----------------------------------------------------------------------------
-def backtest(b, signaux):
+def backtest(b, signaux, spread=0.0):
+    """spread en $ : coût retiré de chaque trade (le bot lit un prix moyen, le courtier facture l'écart)."""
     h, l = b["high"].to_numpy(), b["low"].to_numpy()
     res, fin_dernier = [], -1
     for s in signaux:
         if s["i"] <= fin_dernier:
             continue                  # un seul trade à la fois
         issue = None
+        sens, sl, risque = s["sens"], s["sl"], abs(s["entree"] - s["sl"])
+        cout = spread / risque
+        be = s.get("be")
         for j in range(s["i"] + 1, len(b)):
-            touche_sl = l[j] <= s["sl"] if s["sens"] == 1 else h[j] >= s["sl"]
-            touche_tp = h[j] >= s["tp1"] if s["sens"] == 1 else l[j] <= s["tp1"]
+            touche_sl = l[j] <= sl if sens == 1 else h[j] >= sl
+            touche_tp = h[j] >= s["tp1"] if sens == 1 else l[j] <= s["tp1"]
             if touche_sl:             # prudence : SL compté en premier si les deux dans la même bougie
-                issue = (-1.0, j)
+                issue = ((sl - s["entree"]) * sens / risque - cout, j)
                 break
             if touche_tp:
-                issue = (s["rr"], j)
+                issue = (s["rr"] - cout, j)
                 break
+            if be is not None and (h[j] >= be if sens == 1 else l[j] <= be):
+                sl, be = s["entree"], None    # break-even (actif à partir de la bougie suivante)
         if issue is None:
             break
         fin_dernier = issue[1]
@@ -552,7 +571,9 @@ def resume_backtest(t):
     g, p = t.loc[t.r > 0, "r"].sum(), -t.loc[t.r < 0, "r"].sum()
     courbe = t["r"].cumsum()
     dd = (courbe - courbe.cummax()).min()
-    return (f"Trades : {len(t)} | Réussite : {(t.r > 0).mean() * 100:.0f} % | R/R moyen visé : {t.rr.mean():.2f} | "
+    nul = (t.r.abs() < 0.2).sum()
+    return (f"Trades : {len(t)} | TP1 : {(t.r > 0.2).mean() * 100:.0f} % | SL : {(t.r < -0.2).mean() * 100:.0f} % | "
+            f"break-even : {nul} | R/R moyen visé : {t.rr.mean():.2f} | "
             f"Total : {t.r.sum():+.1f} R | Profit factor : {g / p if p else float('inf'):.2f} | "
             f"Drawdown max : {dd:.1f} R")
 
@@ -568,7 +589,9 @@ def texte_signal(s):
     return (f"XAUUSD {sens} | {heure_locale(s['date'])} | confiance {s['score']}/100\n"
             f"  Entrée {s['entree']:.2f} | SL {s['sl']:.2f} ({abs(s['entree'] - s['sl']):.2f} $)\n"
             f"  TP1 {s['tp1']:.2f} ({s['tp1_type']}, R/R 1:{s['rr']:.1f}) | TP2 {s['tp2']:.2f}\n"
-            f"  Confluences : {', '.join(s['raisons'])}")
+            + (f"  Gestion : quand le prix atteint {s['be']:.2f}, remonte le SL à l'entrée ({s['entree']:.2f}).\n"
+               if s.get("be") else "")
+            + f"  Confluences : {', '.join(s['raisons'])}")
 
 
 def nom_tendance(x):
@@ -689,6 +712,11 @@ def texte_news_du_jour(jour=None):
     return "\n".join(lignes)
 
 
+def news_proche(moment, minutes):
+    """True si une news USD à fort impact tombe à moins de `minutes` de ce moment (avant ou après)."""
+    return any(abs(e["date"] - moment) <= pd.Timedelta(minutes=minutes) for e in calendrier_usd())
+
+
 def alerte_news(moment=None, avant_min=30, apres_min=30):
     """Texte d'avertissement si une news USD à fort impact tombe autour de ce moment."""
     moment = moment or pd.Timestamp.now(tz="UTC")
@@ -729,6 +757,10 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
     for s in signaux:
         cle = s["date"].isoformat()
         if s["date"] >= limite and cle not in deja and s["score"] >= CONFIG["score_min_alerte"]:
+            if CONFIG.get("bloquer_news_min") and news_proche(s["date"] + DUREES["5m"], CONFIG["bloquer_news_min"]):
+                print(f"\nSignal du {heure_locale(s['date'])} ignoré : news à fort impact trop proche.")
+                deja.add(cle)
+                continue
             texte = ("✅ SIGNAL CONFIRMÉ " + texte_signal(s) + f"\n  Prix actuel {prix:.2f} : vérifie ton graphique avant d'entrer."
                      + alerte_news())
             print("\n*** NOUVEAU SIGNAL ***\n" + texte)
@@ -742,6 +774,10 @@ def verifier_une_fois(b, signaux, fichier_etat, fenetre_min):
     if CONFIG.get("pre_alertes", True):
         for p in pre_alertes(b):
             cle = f"pre:{p['sens']}:{p['sweep_date'].isoformat()}"
+            # même sens déjà pré-alerté il y a moins de 2 h : c'est le même setup qui se prolonge, on ne renvoie pas
+            recentes = [pd.Timestamp(d.split(":", 2)[2]) for d in deja if d.startswith(f"pre:{p['sens']}:")]
+            if any(abs(p["sweep_date"] - d) < pd.Timedelta(hours=2) for d in recentes):
+                continue
             if cle not in deja and p["score"] >= CONFIG["score_min_alerte"]:
                 texte = texte_pre_alerte(p) + alerte_news(avant_min=90)
                 print("\n*** PRÉ-ALERTE ***\n" + texte)
