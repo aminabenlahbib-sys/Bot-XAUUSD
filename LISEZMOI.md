@@ -104,4 +104,11 @@ Le bot peut tourner gratuitement sur GitHub, toutes les 5 minutes du lundi au ve
 | 15m | OB / FVG plus fins, creux et sommets de liquidité |
 | 5m | Déclencheur : sweep de liquidité puis CHoCH, en kill zone |
 
-Kill zones (heure de New York) : Londres 2h-5h, NY AM 7h-10h, NY PM 13h-15h. SL sous la mèche du sweep, TP1 = première liquidité à au moins 2R (plafonné à 5R), TP2 = la liquidité suivante. Réglages modifiables en haut du fichier, dans `CONFIG`.
+Kill zones (heure de New York) : Londres 2h-5h, NY AM 7h-10h, NY PM 13h-15h. SL sous la mèche du sweep, avec une marge (0,3 ATR 5m, au moins 0,8 $) et au moins 1 ATR 15m de l'entrée. TP1 = première liquidité à au moins 2R (plafonné à 3R), TP2 = la liquidité suivante.
+
+## Gestion des trades
+- **Break-even** : chaque signal indique un prix (à +1R). Quand il est atteint, remonte ton SL au prix d'entrée.
+- **Un seul trade par setup** : après un signal, le bot n'en envoie pas d'autre dans le même sens pendant 3 h.
+- **News** : en ligne, aucun signal n'est envoyé 30 min avant ou après une news USD à fort impact.
+- **Pré-alertes** : ce ne sont pas des trades. N'utilise pas d'ordre Buy Stop / Sell Stop, attends le signal confirmé.
+- Pour comparer anciens et nouveaux réglages sur l'historique : onglet Actions > Analyse durées > Run workflow. Réglages modifiables en haut du fichier, dans `CONFIG`.
